@@ -26,16 +26,19 @@ miss=0; state=primary; saved=; echo primary > $STATE
 # logo LED is blue.
 # While the house is on fibre: the LEAK DETECTOR runs.  Any conntrack flow
 # from the router's GE2 address (10.11.1.2) that is not one of the router's
-# own velo-path probes and not addressed to this box is house traffic that
-# reached our cellular NAT without a failover -- exactly what must never
-# happen -- and it pages, with the flow, via the witness's channels.
+# own velo-path probes and not addressed to this box, and that the router
+# side is still FEEDING (original-direction packet count growing, or a new
+# entry), is house traffic that reached our cellular NAT without a failover
+# -- exactly what must never happen -- and it pages, with the flow, via the
+# witness's channels.  See leak_check for why the counters, not the entries.
 HOUSE=/tmp/velo540-house.state; house=primary; echo primary > $HOUSE
 SIGNAL=/tmp/velo540-house.signal; AGE=/tmp/velo540-house.age
-LEAK=/tmp/velo540-leak.state; LEAKS=/tmp/velo540-leak.sample
+LEAK=/tmp/velo540-leak.state; LEAKS=/tmp/velo540-leak.sample; LEAKPREV=/tmp/velo540-leak.prev
 house_allow=$(uci -q get velo540.@cell[0].house_allow); house_allow=${house_allow:-"208.67.222.222 76.76.2.0"}  # router-failover's vprobes
-leak_grace=$(uci -q get velo540.@cell[0].leak_grace); leak_grace=${leak_grace:-180}   # s after a failover ends before flows count (TIME_WAIT is 120)
+leak_grace=$(uci -q get velo540.@cell[0].leak_grace); leak_grace=${leak_grace:-30}     # s after a failover ends before the first look (in-flight packets)
+leak_window=$(uci -q get velo540.@cell[0].leak_window); leak_window=${leak_window:-120} # s: two live looks within this window = a leak
 leak_repage=$(uci -q get velo540.@cell[0].leak_repage); leak_repage=${leak_repage:-3600}
-house_since=$(date +%s); leak_hits=0; leak_paged=0; rm -f $LEAK $LEAKS
+house_since=$(date +%s); leak_hits=0; leak_last=0; leak_paged=0; rm -f $LEAK $LEAKS $LEAKPREV
 u() { v=$(uci -q get velo540.@witness[0].$1); echo "${v:-$2}"; }
 pt=$(u pushover_token ""); pu=$(u pushover_user ""); ntfy=$(u ntfy_url "")
 page() {	# $1 = title, $2 = message (same channels as velo540-witness)
@@ -44,25 +47,67 @@ page() {	# $1 = title, $2 = message (same channels as velo540-witness)
 	[ -n "$ntfy" ] && curl -s -m 10 -H "Title: $1" -d "$2" "$ntfy" >/dev/null 2>&1
 	return 0
 }
-leak_check() {
-	local pat t n sample now
+# A failover leaves its house flows in conntrack when it ends.  The router now
+# routes those connections out the fibre with a 10.11.1.2 source, so the far
+# end never hears from them again -- but the far end keeps talking to US: its
+# retransmissions, its idle-timeout FIN an hour later, its RST (Nest's long
+# poll and Apple's OCSP did exactly this after the 2026-10-28 exercise, and
+# every exercise before it), and every such packet refreshes the entry, resets
+# its timeout and moves its state, so neither the entry's age nor its state
+# says whether the ROUTER is still sending.  Only the packet counters do:
+# conntrack accounting (nf_conntrack_acct=1) counts each direction separately,
+# and the first "packets=" on the line is the original direction, i.e. packets
+# that arrived from GE2.  A flow is live only if that count grew since the last
+# look, or the entry is new.  Everything else is residue and ages out on its
+# own (ESTABLISHED: 7440 s).  The earlier version judged ESTABLISHED entries
+# by remaining timeout (2026-09-28); replies defeat that, which is why the
+# weekly exercise still paged "CELLULAR LEAK" for one orphaned flow each time.
+# One read of /proc/net/nf_conntrack can also OMIT an entry that still exists;
+# it is back on the next read with the same count (120 reads on 2026-11-04: 3
+# each lost one of four idle flows).  So "new" must mean never seen since the
+# return to fibre, not absent from the last look: $LEAKPREV is the union of
+# every look, and the first look merges three reads.  Before this, residue from
+# the 11-04 exercise held the row red for hours with no packet crossing eth2.
+snapshot() {	# one line per flow from the router's GE2 address: <key> <orig_packets> <proto/dst:port>
+	local pat t
 	pat="dst=10.11.1.1 "; for t in $house_allow; do pat="$pat|dst=$t "; done
-	sample=$(grep "src=10.11.1.2 " /proc/net/nf_conntrack 2>/dev/null | grep -vE "$pat" \
-		| awk '{d="";p="";for(i=1;i<=NF;i++){if($i~/^dst=/&&d=="")d=substr($i,5);if($i~/^dport=/&&p=="")p=substr($i,7)} print $3"/"d":"p}' \
-		| sort | uniq -c | sort -rn | head -5 | awk '{printf "%s x%d; ", $2, $1}')
-	n=$(grep "src=10.11.1.2 " /proc/net/nf_conntrack 2>/dev/null | grep -vcE "$pat")
+	grep "src=10.11.1.2 " /proc/net/nf_conntrack 2>/dev/null | grep -vE "$pat" \
+		| awk '{ k=$3; o=""; d=""; p="";
+			for (i=1; i<=NF; i++) {
+				if ($i ~ /^(src|dst|sport|dport|type|id)=/ && o == "") k = k "/" $i;	# original tuple: the fields before the first packets=
+				if ($i ~ /^packets=/ && o == "") o = substr($i, 9);
+				if ($i ~ /^dst=/ && d == "") d = substr($i, 5);
+				if ($i ~ /^dport=/ && p == "") p = substr($i, 7) }
+			print k, o + 0, $3 "/" d ":" p }'
+}
+merge() {	# snapshot lines on stdin -> one line per key, highest count seen
+	awk '{ if (!($1 in c) || $2 + 0 > c[$1] + 0) c[$1] = $2; l[$1] = $3 } END { for (k in c) print k, c[k], l[k] }'
+}
+leak_check() {
+	local now n hits sample
 	now=$(date +%s)
+	if [ ! -e $LEAKPREV ]; then	# first look since the return to fibre: all of it is residue until it moves
+		{ snapshot; sleep 1; snapshot; sleep 1; snapshot; } | merge > $LEAKPREV
+		return
+	fi
+	snapshot > $LEAKPREV.cur
+	hits=$( { awk '{ print "P", $0 }' $LEAKPREV; awk 'NF { print "C", $0 }' $LEAKPREV.cur; } \
+		| awk '$1 == "P" { prev[$2] = $3; next } $1 == "C" { if (!($2 in prev) || $3 + 0 > prev[$2] + 0) print $4 }')
+	cat $LEAKPREV $LEAKPREV.cur | merge > $LEAKPREV.new
+	mv $LEAKPREV.new $LEAKPREV; rm -f $LEAKPREV.cur
+	n=$(echo "$hits" | grep -c .)
 	if [ "${n:-0}" -gt 0 ]; then
-		leak_hits=$(( leak_hits + 1 ))
-		[ $leak_hits -ge 2 ] || return		# two consecutive periods, not one stray entry
+		leak_hits=$(( leak_hits + 1 )); leak_last=$now
+		[ $leak_hits -ge 2 ] || return		# two live looks within leak_window, not one stray packet
+		sample=$(echo "$hits" | sort | uniq -c | sort -rn | head -5 | awk '{printf "%s x%d; ", $2, $1}')
 		echo $n > $LEAK; echo "$sample" > $LEAKS
 		if [ $leak_paged -eq 0 ] || [ $(( now - leak_paged )) -ge $leak_repage ]; then
 			page "CELLULAR LEAK: house traffic on 5G while the router says fibre" "$n flow(s) from the house reached the modem with no failover declared: ${sample}Something on the router routes past the tracker."
-			leak_paged=$now
+			leak_paged=$now	# kept across clears: at most one page per leak_repage, however often it flickers
 		fi
-	else
+	elif [ $(( now - leak_last )) -gt $leak_window ]; then
 		leak_hits=0
-		if [ -e $LEAK ]; then rm -f $LEAK $LEAKS; leak_paged=0; logger -t velo540-failover "cellular leak cleared: no house flows on the modem"; fi
+		if [ -e $LEAK ]; then rm -f $LEAK $LEAKS; logger -t velo540-failover "cellular leak cleared: no live house flows on the modem for ${leak_window}s"; fi
 	fi
 }
 house_check() {
@@ -73,6 +118,7 @@ house_check() {
 	echo $age > $AGE
 	if [ "$sig" != "$house" ]; then
 		house=$sig; echo $house > $HOUSE; house_since=$now
+		rm -f $LEAKPREV $LEAKPREV.cur $LEAK $LEAKS; leak_hits=0	# the flows of a failover are legitimate; look afresh when it ends
 		if [ $house = cellular ]; then
 			logger -t velo540-failover "router says the house is on cellular: starting cake-autorate"
 			[ -x /etc/init.d/cake-autorate ] && /etc/init.d/cake-autorate start >/dev/null 2>&1
@@ -86,6 +132,7 @@ house_check() {
 }
 while :; do
 	house_check
+	network_flush_cache	# network.sh keeps its first answer for the life of the process: started before wan was up, this loop skipped every probe from 2026-11-18 to 12-09
 	network_get_gateway gw wan; network_get_device dev wan
 	if [ -z "$gw" ] || [ -z "$dev" ]; then sleep $period; continue; fi
 	for t in $probes; do ip route replace $t via $gw dev $dev metric 5 2>/dev/null; done
