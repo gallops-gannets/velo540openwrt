@@ -25,7 +25,7 @@ config witness
 	option pushover_token ''
 	option pushover_user ''
 	option ntfy_url ''
-	list target 'internet=1.1.1.1'
+	list target 'internet=1.1.1.1,8.8.8.8,9.9.9.9'   # up while any one answers; add @<wan device> to pin it to the primary
 
 # cell: cellular failover (velo540-cell); bands for the optional band lock
 config cell

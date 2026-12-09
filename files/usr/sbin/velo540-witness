@@ -8,7 +8,12 @@
 #       option pushover_token ''  option pushover_user ''
 #       option ntfy_url ''                 # e.g. https://ntfy.sh/mytopic
 #       list target 'router=192.168.9.1'
-#       list target 'internet=1.1.1.1'
+#       list target 'internet=1.1.1.1,8.8.8.8,9.9.9.9@eth4'
+# A target may list several addresses: it is up while ANY of them answers, so
+# one provider's bad day is not "internet DOWN" (1.1.1.1 alone paged eight
+# times on 2026-12-09 with the fibre fine).  @dev sends the pings out of that
+# interface only; without it an address could answer over cellular after this
+# box fails over, and hide the dead primary.
 u() { v=$(uci -q get velo540.@witness[0].$1); echo "${v:-$2}"; }
 period=$(u period 30); fails=$(u fails 3)
 pt=$(u pushover_token ""); pu=$(u pushover_user ""); ntfy=$(u ntfy_url "")
@@ -21,6 +26,12 @@ page() {	# $1 = title, $2 = message
 	[ -n "$ntfy" ] && curl -s -m 10 -H "Title: $1" -d "$2" "$ntfy" >/dev/null 2>&1
 	return 0
 }
+answers() {	# $1 = ip[,ip...][@dev]
+	local a d=
+	case $1 in *@*) d="-I ${1##*@}";; esac
+	for a in $(echo "${1%@*}" | tr ',' ' '); do ping $d -c1 -W3 "$a" >/dev/null 2>&1 && return 0; done
+	return 1
+}
 state_dir=/tmp/velo540-witness; mkdir -p $state_dir
 logger -t velo540-witness "watching: $(echo $targets | tr ' ' ',')"
 while :; do
@@ -28,12 +39,12 @@ while :; do
 	for t in $targets; do
 		name=${t%%=*}; ip=${t##*=}; f=$state_dir/$name
 		miss=$(cat $f.miss 2>/dev/null || echo 0); st=$(cat $f.state 2>/dev/null || echo up)
-		if ping -c1 -W3 "$ip" >/dev/null 2>&1; then
+		if answers "$ip"; then
 			miss=0
-			[ "$st" = down ] && { page "velo witness: $name recovered" "$name ($ip) is answering again after $(( $(date +%s) - $(cat $f.since) ))s"; st=up; }
+			[ "$st" = down ] && { page "velo witness: $name recovered" "$name (${ip%@*}) is answering again after $(( $(date +%s) - $(cat $f.since) ))s"; st=up; }
 		else
 			miss=$(( miss + 1 ))
-			if [ "$st" = up ] && [ $miss -ge $fails ]; then st=down; date +%s > $f.since; page "velo witness: $name DOWN" "$name ($ip) missed $miss pings"; fi
+			if [ "$st" = up ] && [ $miss -ge $fails ]; then st=down; date +%s > $f.since; page "velo witness: $name DOWN" "$name (${ip%@*}) missed $miss pings"; fi
 		fi
 		[ "$st" = down ] && down_any=1
 		echo $miss > $f.miss; echo $st > $f.state

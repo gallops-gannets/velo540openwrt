@@ -68,7 +68,8 @@ backgrounded.
 * **Bad RAM pages** (`config memmap`, `list reserve '4K$0x...'`): re-applied
   to grub.cfg every boot by `velo540-memmap` (one tested 540 has a single
   weak cell that logs corrected ECC machine-checks).
-* **Witness** (`config witness`): `list target 'name=ip'`, `period`, `fails`,
+* **Witness** (`config witness`): `list target 'name=ip[,ip...][@dev]'` (up while any
+  address answers; `@dev` pins the pings to one interface), `period`, `fails`,
   `ntfy_url`, `pushover_token`/`pushover_user`.  Logs state changes, pages on
   down/recovered, lights the red logo LED while anything is down.
 * **WiFi**: off by default; `velo540-wifi on|off|status`, and the failover hook
