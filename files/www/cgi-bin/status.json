@@ -16,6 +16,8 @@ cellinfo=$(velo540-cell status 2>/dev/null | tr "\n" " " | tr -d "\"")
 # house state as the ROUTER reported it (velo540-failover), its age in s (-1 = never), and the leak detector
 house=$(cat /tmp/velo540-house.state 2>/dev/null); house=${house:-primary}
 hage=$(cat /tmp/velo540-house.age 2>/dev/null); hage=${hage:--1}
+# seconds since velo540-failover last sent a probe through the primary (-1 = never)
+probed=$(cat /tmp/velo540-failover.probed 2>/dev/null); case $probed in ''|*[!0-9]*) page=-1;; *) page=$(( $(date +%s) - probed ));; esac
 leak=$(cat /tmp/velo540-leak.state 2>/dev/null); leak=${leak:-0}
 leaks=$(cat /tmp/velo540-leak.sample 2>/dev/null | tr -d '"\\' | head -c 300)
 # cellular bytes this billing cycle (vnstat2, MonthRotate 7), MB -- summed over every
@@ -31,5 +33,5 @@ for i in $(vnstat --dbiflist 2>/dev/null | sed 's/^[^:]*://'); do
 done
 cellmb=$(( cellb / 1000000 ))
 led() { cat /sys/class/leds/pca963x:$1:logo/brightness 2>/dev/null || echo 0; }
-printf '{"host":"%s","uptime":%s,"load":"%s","temp_cpu":%d,"temp_board":%d,"temp_core":%s,"fan_rpm":%d,"fan_duty":%d,"wan_up":%d,"wan_ip":"%s","cellular":%d,"wifi":"%s","dsa":"%s","leds":{"green":%s,"red":%s,"blue":%s},"witness":{%s"_":""},"cell":"%s","house":"%s","house_age":%d,"leak":%d,"leak_sample":"%s","cell_cycle_mb":%d,"ts":"%s"}\n' \
- "$(cat /proc/sys/kernel/hostname)" "$(cut -d. -f1 /proc/uptime)" "$(cut -d' ' -f1 /proc/loadavg)" "$(D 0x02)" "$(D 0x00)" "$core" "$rpm" "$(D 0x40)" "$wan" "$wanip" "$cell" "$(velo540-wifi status 2>/dev/null | cut -d' ' -f2)" "$(cat /sys/module/vc_edge5x0_dsa/parameters/dsa_mask 2>/dev/null)" "$(led green)" "$(led red)" "$(led blue)" "$wit" "$cellinfo" "$house" "$hage" "$leak" "$leaks" "$cellmb" "$(tailscale ip -4 2>/dev/null)"
+printf '{"host":"%s","uptime":%s,"load":"%s","temp_cpu":%d,"temp_board":%d,"temp_core":%s,"fan_rpm":%d,"fan_duty":%d,"wan_up":%d,"wan_ip":"%s","cellular":%d,"wifi":"%s","dsa":"%s","leds":{"green":%s,"red":%s,"blue":%s},"witness":{%s"_":""},"cell":"%s","house":"%s","house_age":%d,"leak":%d,"leak_sample":"%s","cell_cycle_mb":%d,"probe_age":%d,"ts":"%s"}\n' \
+ "$(cat /proc/sys/kernel/hostname)" "$(cut -d. -f1 /proc/uptime)" "$(cut -d' ' -f1 /proc/loadavg)" "$(D 0x02)" "$(D 0x00)" "$core" "$rpm" "$(D 0x40)" "$wan" "$wanip" "$cell" "$(velo540-wifi status 2>/dev/null | cut -d' ' -f2)" "$(cat /sys/module/vc_edge5x0_dsa/parameters/dsa_mask 2>/dev/null)" "$(led green)" "$(led red)" "$(led blue)" "$wit" "$cellinfo" "$house" "$hage" "$leak" "$leaks" "$cellmb" "$page" "$(tailscale ip -4 2>/dev/null)"

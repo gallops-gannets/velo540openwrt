@@ -11,6 +11,7 @@ period=$(uci -q get velo540.@cell[0].probe_period); period=${period:-10}
 fails=$(uci -q get velo540.@cell[0].probe_fails); fails=${fails:-3}
 . /lib/functions/network.sh
 STATE=/tmp/velo540-failover.state
+PROBED=/tmp/velo540-failover.probed	# epoch of the last probe actually sent; status.json turns it into probe_age
 probes="1.1.1.1 8.8.8.8"
 miss=0; state=primary; saved=; echo primary > $STATE
 # House-wide failover is the ROUTER's decision (router-failover withdraws its
@@ -137,6 +138,7 @@ while :; do
 	if [ -z "$gw" ] || [ -z "$dev" ]; then sleep $period; continue; fi
 	for t in $probes; do ip route replace $t via $gw dev $dev metric 5 2>/dev/null; done
 	ok=0; for t in $probes; do ping -I $dev -c1 -W3 $t >/dev/null 2>&1 && { ok=1; break; }; done
+	date +%s > $PROBED
 	if [ $ok -eq 1 ]; then
 		miss=0
 		if [ $state = failover ]; then
